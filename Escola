@@ -1,0 +1,129 @@
+import streamlit as st
+import pandas as pd
+import gspread
+from oauth2client.service_account import ServiceAccountCredentials
+
+# --- CONFIGURAÇÕES DE ALTO NÍVEL ---
+st.set_page_config(page_title="SGE - Sistema de Gestão Escolar", layout="wide", page_icon="🎓")
+
+# Estilização Profissional (CSS Customizado)
+st.markdown("""
+    <style>
+    .stApp { background-color: #f4f7f6; }
+    [data-testid="stSidebar"] { background-color: #1e3a8a; color: white; }
+    .main-card { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+    </style>
+    """, unsafe_allow_html=True)
+
+# --- CONEXÃO COM A BASE DE DADOS (GOOGLE SHEETS) ---
+def conectar_google():
+    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    try:
+        # Tenta carregar dos Secrets (Nuvem) ou arquivo local
+        if "gcp_service_account" in st.secrets:
+            creds = ServiceAccountCredentials.from_json_keyfile_dict(st.secrets["gcp_service_account"], scope)
+        else:
+            creds = ServiceAccountCredentials.from_json_keyfile_name('credentials.json', scope)
+        
+        client = gspread.authorize(creds)
+        return client.open_by_key("1yurzw28SK7rF6LPpbKYShICY0QgexeFbv0ShVbwUkjc")
+    except Exception as e:
+        st.error(f"Erro na conexão com a base de dados: {e}")
+        return None
+
+# --- SISTEMA DE AUTENTICAÇÃO ---
+def login():
+    if 'auth' not in st.session_state:
+        st.session_state.auth = False
+
+    if not st.session_state.auth:
+        with st.container():
+            st.title("🔐 Acesso Restrito - Servidores")
+            col1, col2 = st.columns(2)
+            with col1:
+                user = st.text_input("Usuário").strip().lower()
+                pw = st.text_input("Senha", type="password")
+                if st.button("Entrar no Sistema"):
+                    db = conectar_google()
+                    if db:
+                        try:
+                            ws_serv = db.worksheet("servidores")
+                            servidores = pd.DataFrame(ws_serv.get_all_records())
+                            valid = servidores[(servidores['usuario'].astype(str) == user) & 
+                                              (servidores['senha'].astype(str) == pw)]
+                            if not valid.empty:
+                                st.session_state.auth = True
+                                st.session_state.user_data = valid.iloc[0].to_dict()
+                                st.rerun()
+                            else:
+                                st.error("Usuário ou senha inválidos.")
+                        except:
+                            st.error("Erro: Verifique se a aba 'servidores' existe na planilha.")
+            return False
+    return True
+
+# --- PAINEL PRINCIPAL ---
+if login():
+    db = conectar_google()
+    user_info = st.session_state.user_data
+    
+    # Barra Lateral
+    st.sidebar.title("🎓 SGE Dashboard")
+    st.sidebar.write(f"Bem-vindo, **{user_info['nome']}**")
+    st.sidebar.info(f"Cargo: {user_info['cargo']}")
+    
+    menu = st.sidebar.radio("Navegação", ["Dashboard Alunos", "Lançar Notas/Frequência", "Cadastrar Novo Aluno", "Configurações"])
+    
+    if st.sidebar.button("Sair do Sistema"):
+        st.session_state.auth = False
+        st.rerun()
+
+    # --- LÓGICA DAS PÁGINAS ---
+    if menu == "Dashboard Alunos":
+        st.header("📊 Listagem Geral de Alunos")
+        ws_alunos = db.worksheet("alunos")
+        df_alunos = pd.DataFrame(ws_alunos.get_all_records())
+        
+        # Filtros Rápidos
+        turmas = df_alunos['turma'].unique()
+        filtro_turma = st.selectbox("Filtrar por Turma", ["Todos"] + list(turmas))
+        
+        if filtro_turma != "Todos":
+            df_alunos = df_alunos[df_alunos['turma'] == filtro_turma]
+            
+        st.dataframe(df_alunos, use_container_width=True)
+
+    elif menu == "Lançar Notas/Frequência":
+        st.header("📝 Atualização de Dados Acadêmicos")
+        ws_alunos = db.worksheet("alunos")
+        records = ws_alunos.get_all_records()
+        df_alunos = pd.DataFrame(records)
+        
+        aluno_nome = st.selectbox("Selecione o Aluno", df_alunos['nome'].tolist())
+        aluno_data = df_alunos[df_alunos['nome'] == aluno_nome].iloc[0]
+        idx_planilha = df_alunos[df_alunos['nome'] == aluno_nome].index[0] + 2
+        
+        with st.form("update_form"):
+            col1, col2 = st.columns(2)
+            nova_nota = col1.number_input("Nota Atual", value=float(aluno_data['notas']))
+            nova_freq = col2.number_input("Frequência (%)", value=int(aluno_data['frequencia']), max_value=100)
+            obs = st.text_area("Observações", value=str(aluno_data['observacoes']))
+            
+            if st.form_submit_button("Salvar Alterações"):
+                # Atualiza na planilha (A=1, B=2...) - Exemplo: Notas na coluna E, Freq na D
+                # Ajuste as letras das colunas conforme sua planilha
+                ws_alunos.update_cell(idx_planilha, 4, nova_freq) # Supondo Coluna D
+                ws_alunos.update_cell(idx_planilha, 5, nova_nota) # Supondo Coluna E
+                ws_alunos.update_cell(idx_planilha, 6, obs)       # Supondo Coluna F
+                st.success(f"Dados de {aluno_nome} atualizados!")
+                st.cache_data.clear()
+
+    elif menu == "Cadastrar Novo Aluno":
+        st.header("➕ Cadastro de Matrícula")
+        with st.form("cadastro_aluno"):
+            nome = st.text_input("Nome Completo do Aluno")
+            turma = st.selectbox("Turma", ["1º Ano", "2º Ano", "3º Ano"])
+            if st.form_submit_button("Finalizar Matrícula"):
+                ws_alunos = db.worksheet("alunos")
+                ws_alunos.append_row([len(ws_alunos.get_all_values()), nome, turma, 100, 0, ""])
+                st.success("Aluno matriculado com sucesso!")
